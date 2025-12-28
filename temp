@@ -1,0 +1,103 @@
+kubectl port-forward svc/highload-service 8080:80
+kubectl port-forward svc/prometheus 9090:9090
+kubectl port-forward svc/grafana 3000:3000
+
+histogram_quantile(
+  0.50,
+  sum(rate(highload_request_duration_seconds_bucket{endpoint="api_metrics"}[5m])) by (le)
+)
+
+histogram_quantile(
+  0.95,
+  sum(rate(highload_request_duration_seconds_bucket{endpoint="api_metrics"}[5m])) by (le)
+)
+histogram_quantile(
+  0.99,
+  sum(rate(highload_request_duration_seconds_bucket{endpoint="api_metrics"}[5m])) by (le)
+)
+rate(highload_anomalies_detected_total[1m]) * 60
+highload_metrics_processed_total
+
+
+set -euo pipefail
+
+# 1) BASE_URL
+BASE_URL="http://$(minikube ip):$(kubectl get svc highload-service -o jsonpath='{.spec.ports[0].nodePort}')"
+
+# 2) Параметры синтетики
+DEVICE="device_synth_1"
+N=600
+ANOMS=12
+STEP=$((N/ANOMS))
+if [ "$STEP" -lt 1 ]; then STEP=1; fi
+
+GT="/tmp/gt_idx.txt"
+ANOMS_JSON="/tmp/anoms.json"
+
+echo "========================================"
+echo "Synthetic anomaly run"
+echo "BASE_URL: $BASE_URL"
+echo "DEVICE:   $DEVICE"
+echo "N:        $N"
+echo "ANOMS:    $ANOMS"
+echo "STEP:     $STEP"
+echo "GT file:  $GT"
+echo "OUT json: $ANOMS_JSON"
+echo "========================================"
+
+# 3) Ground truth positions
+: > "$GT"
+for ((i=STEP;i<=N;i+=STEP)); do
+  echo "$i" >> "$GT"
+done
+
+echo "[INFO] Ground truth anomaly indices:"
+head -20 "$GT" || true
+echo "[INFO] Total GT anomalies: $(wc -l < "$GT")"
+
+# 4) Отправка данных
+echo "[INFO] Sending $N events to /api/metrics ..."
+for ((i=1;i<=N;i++)); do
+  cpu=$((50 + (i % 6)))   # 50..55 (нормальный фон)
+
+  # вставляем spike
+  if grep -qx "$i" "$GT"; then
+    cpu=200
+  fi
+
+  curl -s -o /dev/null -X POST "$BASE_URL/api/metrics" \
+    -H "Content-Type: application/json" \
+    -d "{\"timestamp\":$i,\"device_id\":\"$DEVICE\",\"cpu\":$cpu,\"rps\":320,\"memory\":60.0}"
+
+  # прогресс каждые 50
+  if (( i % 50 == 0 )); then
+    echo "  sent: $i/$N"
+  fi
+done
+
+# 5) Дать воркерам обработать очередь
+echo "[INFO] Waiting for processing..."
+sleep 3
+
+# 6) Забрать аномалии
+echo "[INFO] Fetching detected anomalies..."
+curl -s "$BASE_URL/api/anomalies?limit=5000" | tee "$ANOMS_JSON"
+echo
+
+# 7) Метрики, подтверждение, что аномалии были детектированы
+echo "[INFO] Prometheus metrics (anomalies/processed/queue):"
+curl -s "$BASE_URL/metrics" | egrep "highload_anomalies_detected_total|highload_metrics_processed_total|highload_ingest_queue_depth" || true
+
+echo "========================================"
+echo "Done."
+echo "Next (for report):"
+echo "  - Ground truth indices: $GT"
+echo "  - Detected anomalies JSON: $ANOMS_JSON"
+echo "========================================"
+
+count(up{job="highload-service"} == 1)
+count(up{kubernetes_namespace="default", kubernetes_pod_name=~"highload-service-.*"} == 1)
+kube_deployment_status_replicas_available{deployment="highload-service", namespace="default"}
+count(up{app="highload-service"} == 1)
+
+

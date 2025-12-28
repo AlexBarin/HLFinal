@@ -1,0 +1,57 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: highload-service
+  labels:
+    app: highload-service
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: highload-service
+  template:
+    metadata:
+      labels:
+        app: highload-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+      - name: highload-service
+        image: highload-service:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: REDIS_ADDR
+          value: "redis-service:6379"
+        - name: PORT
+          value: "8080"
+        # Optional tuning knobs. Defaults are safe for local clusters.
+        - name: WORKERS
+          value: "16"
+        - name: QUEUE_SIZE
+          value: "62768"
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 5
+
